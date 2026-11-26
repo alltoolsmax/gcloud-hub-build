@@ -1,0 +1,93 @@
+name: Build GCloud Hub
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: win
+          - os: macos-15-intel      # Electron build được cả chip Apple lẫn Intel trên máy Intel (máy chip Apple của GitHub hay phải chờ)
+            name: mac
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm install
+      - name: Build Windows
+        if: matrix.name == 'win'
+        run: |
+          npx electron-builder --win nsis --x64 --publish never
+          node tools/make-downloads.js
+      - name: Build macOS
+        if: matrix.name == 'mac'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npx electron-builder --mac dmg --x64 --arm64 --publish never
+          for APP in dist/mac/*.app dist/mac-arm64/*.app; do
+            codesign --verify --deep --strict "$APP"
+            file "$APP/Contents/MacOS/"*
+          done
+          file dist/mac-arm64/*.app/Contents/MacOS/* | grep -q arm64
+          file dist/mac/*.app/Contents/MacOS/* | grep -q x86_64
+          VER=$(node -p "require('./package.json').version")
+          node tools/make-downloads.js --mac "dist/GCloudHub-$VER-arm64.dmg" "dist/GCloudHub-$VER-x64.dmg"
+      - name: Đưa lên Releases (bản nháp)
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          TAG="v$VER"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --draft --title "GCloud Hub $TAG" \
+              --notes "Windows: gcloud_hub_win.zip (khách cài lần đầu). macOS: gcloud_hub_mac.zip (2 bộ cài chip Apple M + Intel)." \
+              --target "${{ github.sha }}" || sleep 10
+          if [ "${{ matrix.name }}" = "win" ]; then D=dist/downloads; else D=dist/downloads-mac; fi
+          gh release upload "$TAG" $D/* --clobber
+
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - name: Công bố bản mới (latest)
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          gh release edit "v$VER" --draft=false --latest
